@@ -19,6 +19,9 @@ OpenLineage job (lineage.py) and one DVC stage (dvc.yaml).
   weather_sensitivity  daily_rides_weather      processed/weather_sensitivity
   station_conditions   trips_clean + station_match  processed/
                   + station_rides + daily_rides_weather  station_condition_rides
+  netflow_bands   trips_clean + station_match   processed/area_hourly,
+                  + station_rides + daily_rides_weather  netflow_bands.geojson
+                  + community areas
   export          processed hand-off tables     exports/*.csv
 
 Usage:  python pipeline/pipeline.py              # all steps but fetch_gbfs
@@ -81,7 +84,7 @@ INTERIM, PROCESSED, EXPORTS = (p(CFG["paths"][k]) for k in
 TRIPS_DIR = os.path.join(INTERIM, "trips_clean")
 HANDOFF = ["daily_rides_weather", "hourly_rides", "station_rides",
            "trip_quality", "station_match", "area_rides",
-           "area_daily_rides", "station_condition_rides",
+           "area_daily_rides", "station_condition_rides", "area_hourly",
            "weather_sensitivity"]                    # exported to CSV
 
 
@@ -836,23 +839,260 @@ def station_conditions():
               "| condition days add up to active days:", bool(check))
 
 
+# hourly net-flow map (Brief 2): docks blended into a smooth surface, cut
+# into 7 colour steps; Tableau draws the steps as shapes (GeoJSON)
+GRID_KM = 0.08           # surface resolution
+BLEND_KM = 0.3           # Gaussian blend radius (sigma) for nearby docks
+MIN_BLENDED_DOCKS = 8    # no surface where fewer docks are within reach
+KM_X, KM_Y = 111.32 * np.cos(np.radians(41.88)), 110.57   # km per degree
+BANDS_GEOJSON = os.path.join(PROCESSED, "netflow_bands.geojson")
+BAND_NAMES = ["Draining fast", "Draining", "Draining slightly", "Balanced",
+              "Filling slightly", "Filling", "Filling fast"]
+
+
+def to_km(lng, lat):
+    """Degrees -> km on a flat grid centred on Chicago."""
+    return (np.asarray(lng) + 87.7) * KM_X, (np.asarray(lat) - 41.88) * KM_Y
+
+
+def netflow_bands():
+    """Hourly arrivals and departures at docked stations by day type and
+    weather: per community area (tide chart) and as smooth band shapes
+    (map)."""
+    import contourpy
+    from shapely import contains_xy, set_precision
+    from shapely.geometry import Polygon, mapping
+    from shapely.ops import transform, unary_union
+    with lineage_run(
+            "netflow_bands",
+            "Arrivals (timed at start + duration) and departures per clock "
+            "hour at the docked stations, by day type (weekday / weekend; "
+            "holidays left out) and weather (warm 65F+, cold <32F, all "
+            "days). Per community area as counts; for the map, each dock's "
+            "net flow per dock is blended over ~300 m (Gaussian) on an 80 m "
+            "grid and cut into 7 steps, written as GeoJSON shapes for two "
+            "views: bikes gained since 4 am, and net flow this hour.",
+            [DS_TRIPS, ds("station_match"), ds("station_rides"),
+             ds("daily_rides_weather"), DS_AREAS],
+            [ds("area_hourly"), "data/processed/netflow_bands"]) as ctx:
+        _, key = station_keys()
+        sr = pd.read_parquet(out("station_rides"))
+        sr = (sr[sr["is_public_rack"].eq(0) & sr["capacity"].gt(0)]
+              .drop_duplicates("station_id").set_index("station_id"))
+        d = pd.read_parquet(out("daily_rides_weather"))
+        cal = pd.DataFrame({
+            "date": d["date"],
+            # weekend first: a holiday on a Saturday counts as a weekend
+            "day_type": np.where(d["is_weekend"].eq(1), "Weekend",
+                                 np.where(d["is_holiday"].eq(1), "Holiday",
+                                          "Weekday")),
+            "season": np.where(d["temp_band"].isin(["65-80F", "80F+"]),
+                               "Warm", np.where(d["temp_band"].eq("<32F"),
+                                                "Cold", "Mild"))}
+                           ).set_index("date")
+        parts = []
+        cols = ["date", "started_at", "hour", "duration_min",
+                "start_station_id", "start_station_name", "end_station_id",
+                "end_station_name"]
+        for f in trip_files():
+            t = read_trips(f, cols)
+            for e, ev in (("start", "departures"), ("end", "arrivals")):
+                s = t.dropna(subset=[f"{e}_station_name"])
+                k = key.reindex(pd.MultiIndex.from_frame(
+                    s[[f"{e}_station_id", f"{e}_station_name"]])).to_numpy()
+                s = s.assign(key=k)
+                s = s[s["key"].isin(sr.index)]
+                hour = (s["hour"] if e == "start" else
+                        (s["started_at"] + pd.to_timedelta(
+                            s["duration_min"], unit="min")).dt.hour)
+                s = s.assign(h=hour.to_numpy(), ev=ev).join(cal, on="date")
+                parts.append(s.groupby(["key", "day_type", "season", "h",
+                                        "ev"]).size())
+        c = (pd.concat(parts).groupby(level=list(range(5))).sum()
+             .rename("n").reset_index())
+        c = c[c["day_type"] != "Holiday"]
+        conds = [(dt, w) for dt in ("Weekday", "Weekend")
+                 for w in ("Warm", "Cold", "All")]
+        si = sr.index.get_indexer(c["key"])
+        hr = c["h"].to_numpy()
+        flows, n_days = {}, {}
+        for dt, w in conds:
+            m = ((c["day_type"] == dt)
+                 & ((c["season"] == w) if w != "All" else True)).to_numpy()
+            n_days[(dt, w)] = int(((cal["day_type"] == dt)
+                                   & ((cal["season"] == w) if w != "All"
+                                      else True)).sum())
+            for ev in ("arrivals", "departures"):
+                a = np.zeros((len(sr), 24))
+                me = m & (c["ev"] == ev).to_numpy()
+                np.add.at(a, (si[me], hr[me]), c["n"].to_numpy()[me])
+                flows[(dt, w, ev)] = a                 # totals over the days
+        order = (np.arange(24) + 4) % 24            # the day starts at 4 am
+        hour_from_4am = (np.arange(24) - 4) % 24
+        labels = [f"{(h - 1) % 12 + 1} {'am' if h < 12 else 'pm'}"
+                  for h in range(24)]
+
+        def since_4am(net):                          # stations x 24, clock order
+            cs = np.cumsum(net[:, order], axis=1)
+            res = np.empty_like(cs)
+            res[:, order] = cs
+            return res
+
+        # tide chart: exact counts per community area
+        areas = sorted(sr["community_area"].dropna().unique())
+        member = (sr["community_area"].to_numpy()[None, :]
+                  == np.array(areas)[:, None]).astype(float)
+        docks = member @ sr["capacity"].to_numpy(float)
+        tide = []
+        for dt, w in conds:
+            nd = n_days[(dt, w)]
+            arr = member @ flows[(dt, w, "arrivals")]
+            dep = member @ flows[(dt, w, "departures")]
+            per = docks[:, None] * nd
+            tide.append(pd.DataFrame({
+                "community_area": np.repeat(areas, 24), "day_type": dt,
+                "weather": w, "hour": np.tile(np.arange(24), len(areas)),
+                "hour_from_4am": np.tile(hour_from_4am, len(areas)),
+                "hour_label": np.tile(labels, len(areas)), "n_days": nd,
+                "docks": np.repeat(docks.astype(int), 24),
+                "arrivals": arr.ravel().astype(int),
+                "departures": dep.ravel().astype(int),
+                "arrivals_per_dock": (arr / per).ravel().round(4),
+                "departures_per_dock": (dep / per).ravel().round(4),
+                "net_per_dock": ((arr - dep) / per).ravel().round(4),
+                "since_4am_per_dock": (since_4am(arr - dep) / per)
+                .ravel().round(4)}))
+        tide = pd.concat(tide, ignore_index=True)
+        tide.to_parquet(out("area_hourly"), index=False)
+        ctx["schemas"][ds("area_hourly")] = tide
+        print("area_hourly", tide.shape)
+
+        # map: blended surface on a grid over the city
+        with open(p(DS_AREAS), encoding="utf-8") as fh:
+            feats = json.load(fh)["features"]
+        city = unary_union([transform(lambda x, y, z=None: to_km(x, y),
+                                      shape(f_["geometry"])) for f_ in feats]
+                           ).buffer(0)
+        x0, y0, x1, y1 = city.bounds
+        gx = np.arange(x0, x1 + GRID_KM, GRID_KM)
+        gy = np.arange(y0, y1 + GRID_KM, GRID_KM)
+        sx, sy = to_km(sr["lng"].to_numpy(), sr["lat"].to_numpy())
+        cap = sr["capacity"].to_numpy(float)
+        # Gaussian blend as two matrix products (separable kernel)
+        kx = np.exp(-(gx[:, None] - sx[None]) ** 2 / (2 * BLEND_KM ** 2))
+        ky = np.exp(-(gy[:, None] - sy[None]) ** 2 / (2 * BLEND_KM ** 2))
+
+        def blend(v):                                # stations -> grid (y, x)
+            return (ky * v[None]) @ kx.T
+
+        wcap = blend(cap)
+        GX, GY = np.meshgrid(gx, gy)
+        ok = contains_xy(city, GX, GY) & (wcap > MIN_BLENDED_DOCKS)
+        views = {}
+        for dt, w in conds:
+            nd = n_days[(dt, w)]
+            net = (flows[(dt, w, "arrivals")]
+                   - flows[(dt, w, "departures")]) / nd   # per day
+            views[(dt, w, "this_hour")] = net
+            views[(dt, w, "since_4am")] = since_4am(net)
+        def frame(k_, h):                            # per dock, per day
+            with np.errstate(invalid="ignore", divide="ignore"):
+                return np.where(ok, blend(views[k_][:, h]) / wcap, np.nan)
+
+        # step edges: 1/7, 3/7, 5/7 of the busiest frame's 97th percentile
+        top = {}
+        for k_ in views:
+            for h in range(24):
+                q = float(np.nanquantile(np.abs(frame(k_, h)), 0.97))
+                top[k_[2]] = max(top.get(k_[2], 0.0), q)
+        edges = {v: np.array([-5, -3, -1, 1, 3, 5]) / 7 * t
+                 for v, t in top.items()}
+        features = []
+
+        def polygonal(g_):
+            """Only the polygon parts of a geometry (or None)."""
+            if g_.geom_type in ("Polygon", "MultiPolygon"):
+                return g_
+            parts_ = [x for x in getattr(g_, "geoms", [])
+                      if x.geom_type in ("Polygon", "MultiPolygon")]
+            return unary_union(parts_) if parts_ else None
+
+        def to_deg(x, y, z=None):
+            return np.asarray(x) / KM_X - 87.7, np.asarray(y) / KM_Y + 41.88
+
+        for (dt, w, view) in views:
+            e = edges[view]
+            lims = np.r_[-1e6, e, 1e6]
+            for h in range(24):
+                gen = contourpy.contour_generator(
+                    gx, gy, np.ma.masked_invalid(frame((dt, w, view), h)),
+                    fill_type=contourpy.FillType.OuterOffset)
+                for b in range(7):
+                    if b == 3:                       # balanced: left blank
+                        continue
+                    pts, offs = gen.filled(lims[b], lims[b + 1])
+                    polys = []
+                    for xy, off in zip(pts, offs):
+                        rings = [xy[off[j]:off[j + 1]]
+                                 for j in range(len(off) - 1)]
+                        if len(rings[0]) >= 4:
+                            polys.append(Polygon(rings[0], [r_ for r_ in
+                                         rings[1:] if len(r_) >= 4]).buffer(0))
+                    if not polys:
+                        continue
+                    # simplify, then snap to a 1e-5 degree grid (~1 m);
+                    # set_precision keeps the shapes valid while rounding
+                    geom = polygonal(unary_union(polys).simplify(0.02))
+                    if geom is not None:
+                        geom = polygonal(set_precision(
+                            transform(to_deg, geom), 1e-5))
+                    if geom is None or geom.is_empty:
+                        continue
+                    features.append({
+                        "type": "Feature",
+                        "geometry": mapping(geom),
+                        "properties": {
+                            "day_type": dt, "weather": w, "view": view,
+                            "hour": int(h),
+                            "hour_from_4am": int(hour_from_4am[h]),
+                            "hour_label": labels[h], "band": b,
+                            "band_label": BAND_NAMES[b],
+                            "band_min": None if b == 0 else round(float(lims[b]), 4),
+                            "band_max": None if b == 6 else round(float(lims[b + 1]), 4)}})
+        with open(BANDS_GEOJSON, "w", encoding="utf-8") as fh:
+            json.dump({"type": "FeatureCollection", "features": features},
+                      fh, separators=(",", ":"))
+        print("netflow_bands", len(features), "shapes |",
+              os.path.getsize(BANDS_GEOJSON) // 1024, "KB | step edges",
+              {v: np.round(e, 3).tolist() for v, e in edges.items()})
+
+
 def export():
-    """Hand-off parquet -> CSV for Tableau (same columns)."""
+    """Hand-off parquet -> CSV for Tableau (same columns), plus the net-flow
+    band shapes (GeoJSON)."""
     with lineage_run("export", "Write the hand-off tables as CSV for "
-                     "Tableau.", [ds(n) for n in HANDOFF],
-                     [f"data/exports/{n}.csv" for n in HANDOFF]):
+                     "Tableau, and copy the net-flow band GeoJSON.",
+                     [ds(n) for n in HANDOFF] + ["data/processed/netflow_bands"],
+                     [f"data/exports/{n}.csv" for n in HANDOFF]
+                     + ["data/exports/netflow_bands.geojson"]):
         os.makedirs(EXPORTS, exist_ok=True)
         for n in HANDOFF:
             pd.read_parquet(out(n)).to_csv(
                 os.path.join(EXPORTS, n + ".csv"), index=False)
-        print("exported", len(HANDOFF), "CSVs")
+        if os.path.exists(BANDS_GEOJSON):
+            with open(BANDS_GEOJSON, encoding="utf-8") as src, open(
+                    os.path.join(EXPORTS, "netflow_bands.geojson"), "w",
+                    encoding="utf-8") as dst:
+                dst.write(src.read())
+        print("exported", len(HANDOFF), "CSVs + netflow_bands.geojson")
 
 
 STEPS = {"clean_trips": clean_trips, "clean_weather": clean_weather,
          "match_stations": match_stations,
          "aggregate_trips": aggregate_trips, "join_weather": join_weather,
          "weather_sensitivity": weather_sensitivity,
-         "station_conditions": station_conditions, "export": export}
+         "station_conditions": station_conditions,
+         "netflow_bands": netflow_bands, "export": export}
 
 if __name__ == "__main__":
     for folder in (INTERIM, PROCESSED, EXPORTS):

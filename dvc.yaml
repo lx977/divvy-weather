@@ -89,6 +89,21 @@ stages:
       - ${paths.processed}/station_condition_rides.parquet:
           cache: false
 
+  netflow_bands:
+    cmd: python pipeline/pipeline.py netflow_bands
+    deps:
+      - pipeline/pipeline.py
+      - ${paths.interim}/trips_clean
+      - ${paths.processed}/station_match.parquet
+      - ${paths.processed}/station_rides.parquet
+      - ${paths.processed}/daily_rides_weather.parquet
+      - ${community_areas}
+    outs:
+      - ${paths.processed}/area_hourly.parquet:
+          cache: false
+      - ${paths.processed}/netflow_bands.geojson:
+          cache: false
+
   export:
     cmd: python pipeline/pipeline.py export
     deps:
@@ -101,6 +116,8 @@ stages:
       - ${paths.processed}/area_rides.parquet
       - ${paths.processed}/area_daily_rides.parquet
       - ${paths.processed}/station_condition_rides.parquet
+      - ${paths.processed}/area_hourly.parquet
+      - ${paths.processed}/netflow_bands.geojson
       - ${paths.processed}/weather_sensitivity.parquet
     outs:
       - ${paths.exports}:
