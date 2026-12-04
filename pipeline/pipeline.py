@@ -12,7 +12,8 @@ OpenLineage job (lineage.py) and one DVC stage (dvc.yaml).
   match_stations  trips_clean + GBFS snapshot   processed/station_match
   aggregate_trips trips_clean + station_match   processed/daily_rides,
                   + community areas             hourly_rides, station_rides,
-                                                area_rides, trip_quality
+                                                area_rides, area_daily_rides,
+                                                trip_quality
   join_weather    daily_rides + weather         processed/daily_rides_weather
                   + US holidays
   weather_sensitivity  daily_rides_weather      processed/weather_sensitivity
@@ -78,7 +79,7 @@ INTERIM, PROCESSED, EXPORTS = (p(CFG["paths"][k]) for k in
 TRIPS_DIR = os.path.join(INTERIM, "trips_clean")
 HANDOFF = ["daily_rides_weather", "hourly_rides", "station_rides",
            "trip_quality", "station_match", "area_rides",
-           "weather_sensitivity"]                    # exported to CSV
+           "area_daily_rides", "weather_sensitivity"]  # exported to CSV
 
 
 def out(name):
@@ -476,9 +477,9 @@ def area_lookup():
 
 # ------------------------------------------------------- aggregates ----
 def aggregate_trips():
-    """Clean trips -> daily / hourly / station / quality tables."""
+    """Clean trips -> daily / hourly / station / area / quality tables."""
     outs = ["daily_rides", "hourly_rides", "station_rides", "area_rides",
-            "trip_quality"]
+            "area_daily_rides", "trip_quality"]
     with lineage_run(
             "aggregate_trips",
             "Aggregate clean trips to the study window: rides and duration "
@@ -486,7 +487,8 @@ def aggregate_trips():
             "station (start and end rides, active days, rides per dock per "
             "day, community area); per community area (station rides by "
             "station location, dockless rides by their rounded start "
-            "coordinates); plus the cleaning quality log.",
+            "coordinates), in total and per day (with docked-station starts, "
+            "ends and dock capacity); plus the cleaning quality log.",
             [DS_TRIPS, ds("station_match"), DS_AREAS],
             [ds(o) for o in outs]) as ctx:
         m = pd.read_parquet(out("station_match"))
@@ -503,8 +505,11 @@ def aggregate_trips():
         area_of = area_lookup()
         best["community_area"] = area_of(best["lat"].to_numpy(float),
                                          best["lng"].to_numpy(float))
+        # docked station = has dock capacity and is not a public rack
+        dock_key = best["is_public_rack"].eq(0) & best["capacity"].gt(0)
         daily, hourly, starts, ends, span, quality = [], [], [], [], [], []
         areas = []
+        area_days = {"start": [], "end": [], "dockless": []}
         for f in trip_files():
             t = read_trips(f)
             obs = {"observed": True}
@@ -524,6 +529,12 @@ def aggregate_trips():
                 acc.append(s.groupby(["key", "member_casual"], **obs)
                            .size())
                 span.append(s.groupby("key")["date"].agg(["min", "max"]))
+                # per community area x day, by the station's location
+                area_days[e].append(
+                    s.assign(area=s["key"].map(best["community_area"]),
+                             dock=s["key"].map(dock_key).eq(True))
+                    .groupby(["date", "area", "member_casual"], **obs)
+                    .agg(station=("key", "size"), dock=("dock", "sum")))
                 if e == "start":
                     areas.append(s.assign(area=s["key"].map(
                         best["community_area"]), dockless=False)
@@ -539,6 +550,13 @@ def aggregate_trips():
                          .assign(dockless=True)
                          .groupby(["area", "member_casual", "dockless"],
                                   **obs).size())
+            dd = t.loc[t["dockless"],
+                       ["date", "start_lat", "start_lng", "member_casual"]]
+            dd = dd.assign(start_lat=dd["start_lat"].round(2),
+                           start_lng=dd["start_lng"].round(2))
+            area_days["dockless"].append(
+                dd.merge(pts, on=["start_lat", "start_lng"])
+                .groupby(["date", "area", "member_casual"], **obs).size())
             with open(f.replace(".parquet", ".quality.json"),
                       encoding="utf-8") as fh:
                 quality.append(json.load(fh))
@@ -561,6 +579,9 @@ def aggregate_trips():
         st["rides_per_dock_per_day"] = (
             (st["rides"] + st["end_rides"]) / st["capacity"]
             / st["active_days"]).where(docked).round(3)
+        # dock capacity per area: docked stations with rides in the window
+        area_docks = (st[docked].drop_duplicates("key")
+                      .groupby("community_area")["capacity"].sum())
         st = st[["start_station_name", "member_casual", "rides",
                  "station_id", "short_name", "lat", "lng", "capacity",
                  "is_public_rack", "end_rides", "active_days",
@@ -577,6 +598,33 @@ def aggregate_trips():
             ["community_area", "member_casual", "rides", "station_rides",
              "dockless_rides"]]
 
+        # community area x day x rider type, dense: days with no rides are 0
+        sd, ed = combine(area_days["start"]), combine(area_days["end"])
+        ad = pd.concat({"station_rides": sd["station"],
+                        "dockless_rides": combine(area_days["dockless"]),
+                        "dock_starts": sd["dock"],
+                        "dock_ends": ed["dock"]}, axis=1).reset_index()
+        ad["date"] = pd.to_datetime(ad["date"])
+        for c in ("area", "member_casual"):
+            ad[c] = ad[c].astype(str)
+        grid = pd.MultiIndex.from_product(
+            [pd.date_range(START, END),
+             sorted(set(ad["area"]) | set(ar["community_area"])),
+             sorted(ad["member_casual"].unique())],
+            names=["date", "area", "member_casual"])
+        ad = (ad.set_index(["date", "area", "member_casual"])
+              .reindex(grid).fillna(0).astype(int).reset_index()
+              .rename(columns={"area": "community_area"}))
+        ad["rides"] = ad["station_rides"] + ad["dockless_rides"]
+        ad["docks"] = (ad["community_area"].map(area_docks)
+                       .fillna(0).astype(int))
+        ad["rides_per_dock_per_day"] = (
+            (ad["dock_starts"] + ad["dock_ends"]) / ad["docks"]
+        ).where(ad["docks"].gt(0)).round(3)
+        ad = ad[["date", "community_area", "member_casual", "rides",
+                 "station_rides", "dockless_rides", "dock_starts",
+                 "dock_ends", "docks", "rides_per_dock_per_day"]]
+
         tables = {
             "daily_rides": combine(daily).reset_index(),
             "hourly_rides": combine(hourly).reset_index(),
@@ -584,6 +632,7 @@ def aggregate_trips():
                                              "member_casual"]),
             "area_rides": ar.sort_values(["community_area",
                                           "member_casual"]),
+            "area_daily_rides": ad,
             "trip_quality": pd.DataFrame(quality)[
                 ["month", "inner_file", "rows_raw", "duplicates",
                  "too_short", "too_long_or_negative", "label_matches_data",
