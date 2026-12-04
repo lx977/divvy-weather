@@ -17,6 +17,8 @@ OpenLineage job (lineage.py) and one DVC stage (dvc.yaml).
   join_weather    daily_rides + weather         processed/daily_rides_weather
                   + US holidays
   weather_sensitivity  daily_rides_weather      processed/weather_sensitivity
+  station_conditions   trips_clean + station_match  processed/
+                  + station_rides + daily_rides_weather  station_condition_rides
   export          processed hand-off tables     exports/*.csv
 
 Usage:  python pipeline/pipeline.py              # all steps but fetch_gbfs
@@ -79,7 +81,8 @@ INTERIM, PROCESSED, EXPORTS = (p(CFG["paths"][k]) for k in
 TRIPS_DIR = os.path.join(INTERIM, "trips_clean")
 HANDOFF = ["daily_rides_weather", "hourly_rides", "station_rides",
            "trip_quality", "station_match", "area_rides",
-           "area_daily_rides", "weather_sensitivity"]  # exported to CSV
+           "area_daily_rides", "station_condition_rides",
+           "weather_sensitivity"]                    # exported to CSV
 
 
 def out(name):
@@ -476,6 +479,17 @@ def area_lookup():
 
 
 # ------------------------------------------------------- aggregates ----
+def station_keys():
+    """station_match plus a map (raw trip station ID, name) -> station key.
+
+    The key is the GBFS station id if the trip station matched one, else
+    the raw trip name.
+    """
+    m = pd.read_parquet(out("station_match"))
+    m["key"] = m["station_id"].fillna("raw:" + m["raw_name"])
+    return m, m.set_index(["raw_id", "raw_name"])["key"]
+
+
 def aggregate_trips():
     """Clean trips -> daily / hourly / station / area / quality tables."""
     outs = ["daily_rides", "hourly_rides", "station_rides", "area_rides",
@@ -491,10 +505,7 @@ def aggregate_trips():
             "ends and dock capacity); plus the cleaning quality log.",
             [DS_TRIPS, ds("station_match"), DS_AREAS],
             [ds(o) for o in outs]) as ctx:
-        m = pd.read_parquet(out("station_match"))
-        # station key: GBFS id if matched, else the raw trip name
-        m["key"] = m["station_id"].fillna("raw:" + m["raw_name"])
-        key = m.set_index(["raw_id", "raw_name"])["key"]
+        m, key = station_keys()
         # one descriptive row per station key (GBFS fields, else trip data)
         best = (m.sort_values("trips", ascending=False)
                 .drop_duplicates("key").set_index("key"))
@@ -720,6 +731,111 @@ def weather_sensitivity():
         print(o.to_string(index=False))
 
 
+# hour ranges [from, to) for station_conditions; "All day" is added on top
+TIME_BANDS = {"Morning peak (6-10)": (6, 10), "Midday (10-16)": (10, 16),
+              "Evening peak (16-20)": (16, 20), "Night (20-6)": (20, 6)}
+
+
+def time_band(hour):
+    """Hour of day (0-23 array) -> time-band label."""
+    lab = np.empty(len(hour), dtype=object)
+    for name, (a, b) in TIME_BANDS.items():
+        lab[((hour >= a) & (hour < b)) if a < b else
+            ((hour >= a) | (hour < b))] = name
+    return lab
+
+
+def station_conditions():
+    """Docked stations x day type x temperature band x rain x time of day."""
+    with lineage_run(
+            "station_conditions",
+            "Starts and ends per docked station, split by day type "
+            "(weekday / weekend / holiday), temperature band, rain day and "
+            "time of day (start hour for starts, start + duration for ends), "
+            "with the number of days of each condition in the station's "
+            "active span, so rides per dock per day can be filtered by "
+            "weather and hour.",
+            [DS_TRIPS, ds("station_match"), ds("station_rides"),
+             ds("daily_rides_weather")],
+            [ds("station_condition_rides")]) as ctx:
+        _, key = station_keys()
+        sr = pd.read_parquet(out("station_rides"))
+        sr = sr[sr["is_public_rack"].eq(0) & sr["capacity"].gt(0)]
+        info = (sr.drop_duplicates("station_id").set_index("station_id")
+                [["start_station_name", "community_area", "lat", "lng",
+                  "capacity", "active_days"]])
+        d = pd.read_parquet(out("daily_rides_weather"))
+        cond = ["day_type", "temp_band", "rain_day"]
+        cal = pd.DataFrame({
+            "date": d["date"],
+            # weekend first: a holiday on a Saturday counts as a weekend
+            "day_type": np.where(d["is_weekend"].eq(1), "Weekend",
+                                 np.where(d["is_holiday"].eq(1), "Holiday",
+                                          "Weekday")),
+            "temp_band": d["temp_band"].astype(str),
+            "rain_day": d["rain_day"].astype(int)})
+        cond_of = cal.set_index("date")
+        counts, span = [], []
+        cols = ["date", "started_at", "hour", "duration_min", "member_casual",
+                "start_station_id", "start_station_name", "end_station_id",
+                "end_station_name"]
+        for f in trip_files():
+            t = read_trips(f, cols)
+            for e in ("start", "end"):
+                s = t.dropna(subset=[f"{e}_station_name"])
+                k = key.reindex(pd.MultiIndex.from_frame(
+                    s[[f"{e}_station_id", f"{e}_station_name"]])).to_numpy()
+                s = s.assign(key=k)
+                s = s[s["key"].isin(info.index)]
+                hour = (s["hour"] if e == "start" else
+                        (s["started_at"] + pd.to_timedelta(
+                            s["duration_min"], unit="min")).dt.hour)
+                s = s.assign(time_band=time_band(hour.to_numpy()),
+                             event=f"{e}s").join(cond_of, on="date")
+                span.append(s.groupby("key")["date"].agg(["min", "max"]))
+                counts.append(s.groupby(["key", *cond, "time_band",
+                                         "member_casual", "event"],
+                                        observed=True).size())
+        rides = ["casual_starts", "casual_ends", "member_starts",
+                 "member_ends"]
+        c = (pd.concat(counts).groupby(level=list(range(7)), observed=True)
+             .sum().unstack(["member_casual", "event"], fill_value=0))
+        c.columns = [f"{who}_{ev}" for who, ev in c.columns]
+        c = c.reindex(columns=rides, fill_value=0).reset_index()
+        # days of each condition between a station's first and last ride
+        sp = pd.concat(span).groupby(level=0).agg({"min": "min",
+                                                   "max": "max"})
+        nd = pd.concat([cal[cal["date"].between(a, b)].groupby(cond).size()
+                        .rename("n_days").reset_index().assign(key=k)
+                        for k, (a, b) in sp.iterrows()], ignore_index=True)
+        # dense: every station x condition x time band, 0 when no rides
+        o = (nd.merge(pd.DataFrame({"time_band": list(TIME_BANDS)}),
+                      how="cross")
+             .merge(c, on=["key", *cond, "time_band"], how="left"))
+        o[rides] = o[rides].fillna(0).astype(int)
+        allday = (o.groupby(["key", *cond, "n_days"], as_index=False)[rides]
+                  .sum().assign(time_band="All day"))
+        o = pd.concat([allday, o], ignore_index=True)
+        o = o.join(info, on="key").rename(columns={"key": "station_id"})
+        check = (o[o["time_band"].eq("All day")].groupby("station_id")
+                 ["n_days"].sum().eq(info["active_days"]).all())
+        o["capacity"] = o["capacity"].astype(int)
+        o["rides"] = o[rides].sum(axis=1)
+        o["rides_per_dock_per_day"] = (o["rides"] / o["capacity"]
+                                       / o["n_days"]).round(3)
+        o["time_band"] = pd.Categorical(o["time_band"],
+                                        ["All day", *TIME_BANDS])
+        o = o.sort_values(["station_id", *cond, "time_band"])
+        o["time_band"] = o["time_band"].astype(str)
+        o = o[["station_id", "start_station_name", "community_area", "lat",
+               "lng", "capacity", *cond, "time_band", "n_days", *rides,
+               "rides", "rides_per_dock_per_day"]].reset_index(drop=True)
+        o.to_parquet(out("station_condition_rides"), index=False)
+        ctx["schemas"][ds("station_condition_rides")] = o
+        print("station_condition_rides", o.shape,
+              "| condition days add up to active days:", bool(check))
+
+
 def export():
     """Hand-off parquet -> CSV for Tableau (same columns)."""
     with lineage_run("export", "Write the hand-off tables as CSV for "
@@ -735,7 +851,8 @@ def export():
 STEPS = {"clean_trips": clean_trips, "clean_weather": clean_weather,
          "match_stations": match_stations,
          "aggregate_trips": aggregate_trips, "join_weather": join_weather,
-         "weather_sensitivity": weather_sensitivity, "export": export}
+         "weather_sensitivity": weather_sensitivity,
+         "station_conditions": station_conditions, "export": export}
 
 if __name__ == "__main__":
     for folder in (INTERIM, PROCESSED, EXPORTS):
