@@ -32,6 +32,52 @@ def load_json(*parts):
         return json.load(fh)
 
 
+def net_flow():
+    """Slide 7 (Brief 2): who piles bikes up where. The weekday commuter tide
+    by community area (area_hourly, bikes gained since 4 am at the area's peak
+    hour), and the docks that gain the most bikes per day on weekday mornings
+    vs warm weekends (station_condition_rides, ends - starts)."""
+    a = read("area_hourly")
+    a = a[a["docks"] >= 150]
+    wk = a[(a["day_type"] == "Weekday") & (a["weather"] == "All")]
+    top = wk.loc[wk["since_4am_per_dock"].idxmax()]
+    area, hour = top["community_area"], int(top["hour"])
+    at = a[(a["community_area"] == area) & (a["hour"] == hour)
+           & (a["day_type"] == "Weekday")].set_index("weather")
+    low = wk.loc[wk["since_4am_per_dock"].idxmin()]
+
+    s = read("station_condition_rides")
+
+    def gainer(day_type, bands, time_bands):
+        c = s[(s["day_type"] == day_type) & s["temp_band"].isin(bands)]
+        days = c[c["time_band"] == time_bands[0]].groupby(
+            "station_id")["n_days"].sum()
+        g = c[c["time_band"].isin(time_bands)].groupby(
+            ["station_id", "start_station_name"])[
+            ["casual_starts", "casual_ends", "member_starts", "member_ends",
+             "rides"]].sum().reset_index("start_station_name")
+        g["per_day"] = (g["casual_ends"] + g["member_ends"] - g["casual_starts"]
+                        - g["member_starts"]) / days
+        r = g.loc[g["per_day"].idxmax()]
+        return {"station": r["start_station_name"],
+                "bikes_per_day": round(float(r["per_day"]), 1),
+                "casual_share": round(float(
+                    (r["casual_starts"] + r["casual_ends"]) / r["rides"]), 2)}
+
+    return {
+        "fill_area": area, "fill_hour": top["hour_label"],
+        "fill_bikes": {w: int(round(at.loc[w, "since_4am_per_dock"]
+                                    * at.loc[w, "docks"]))
+                       for w in ["All", "Warm", "Cold"]},
+        "fill_per_dock": round(float(top["since_4am_per_dock"]), 2),
+        "drain_area": low["community_area"],
+        "drain_per_dock": round(float(low["since_4am_per_dock"]), 2),
+        "weekday_dock": gainer("Weekday", ORDER, ["Morning peak (6-10)"]),
+        "weekend_dock": gainer("Weekend", ["65-80F", "80F+"],
+                               ["Morning peak (6-10)", "Midday (10-16)"]),
+    }
+
+
 def main():
     d = read("daily_rides_weather")
     band = d.groupby("temp_band")[["casual_rides", "member_rides"]].mean()
@@ -75,6 +121,7 @@ def main():
         "chi_share": CHI_SHARE,
         "median_stress": round(float(stress.median()), 2),
         "max_stress": round(float(stress.max()), 1),
+        "net_flow": net_flow(),
         "last12_avg_daily": round(yr("2025-10-01", "2026-09-30") / 365),
         "last12_casual_share": round(
             d.loc[d["date"] >= "2025-10-01", "casual_rides"].sum()

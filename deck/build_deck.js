@@ -311,19 +311,20 @@ pres.addSection({ title: "Act II · Emotion" });
 // ======================================================== ACT III =======
 pres.addSection({ title: "Act III · Evidence" });
 {
+  const N = D.net_flow, wd = N.weekday_dock, we = N.weekend_dock;
   const s = content("Act III · Evidence", "Macro monitor: where the system strains",
-    "Tableau System A: KPIs first, then where, then why");
+    `Commuters fill the ${N.fill_area} on weekday mornings; casual riders fill the lakefront on warm weekends`);
   slot(s, 0.5, 1.35, 6.1, 3.7, "Brief 2 visual + Tableau dashboard", "Save as deck/visuals/brief2.png (1920 px wide), then rebuild", "brief2.png");
   const pts = [
-    ["Cognitive hierarchy", "KPI bullet graphs on top; map and station detail below."],
-    ["Pre-attentive colour", "Coral = casual, teal = member; everything else grey."],
-    ["Responsive filters", "Date, rider type, temperature band, rain/dry."],
+    ["Cognitive hierarchy", "KPI bullet graphs on top; net-flow map and area tide chart below."],
+    ["Pre-attentive colour", "Brown = docks losing bikes, teal = gaining; blank = balanced."],
+    ["Responsive filters", "Hour slider, day type and weather; clicking the tide chart sets the hour."],
   ];
   pts.forEach(([h, b], i) => {
     txt(s, h, { x: 6.9, y: 1.4 + i * 1.2, w: 2.6, h: 0.3, fontSize: 14, bold: true, color: C.text2 });
     txt(s, b, { x: 6.9, y: 1.72 + i * 1.2, w: 2.6, h: 0.7, fontSize: 12, color: C.accent5 });
   });
-  s.addNotes(`Live demo 1 (Tableau, 2 min): set temperature band to 80°F+ and weekend; the lakefront community areas light up. Median docked station sees ${D.median_stress} rides per dock per day; the busiest sees ${D.max_stress}. Caveat on screen: capacity is today's snapshot.`);
+  s.addNotes(`Live demo 1 (Tableau, 2 min). Read the KPI strip left to right. Then the map, set to weekdays, all days, bikes gained since 4 am: drag the hour from 6 am to ${N.fill_hour}. The ${N.fill_area} turns teal, +${N.fill_bikes.All} bikes across its docks, while ${N.drain_area} and Lincoln Park turn brown. Drag on to 6 pm: the tide runs back out. Switch to warm days: the ${N.fill_area} pile-up grows to ${N.fill_bikes.Warm} bikes, ${Math.round(N.fill_bikes.Warm / N.fill_bikes.Cold)}x a cold weekday (${N.fill_bikes.Cold}), so even the commuter tide follows the weather. Now warm weekends at 2 pm: the teal moves to the beaches and Wrigley Field. ${we.station} gains ${Math.round(we.bikes_per_day)} bikes between 6 am and 4 pm on a warm weekend day (${pct(we.casual_share)} casual), about as many as ${wd.station} gains between 6 and 10 am on a weekday (${Math.round(wd.bikes_per_day)}, ${pct(wd.casual_share)} casual). Same size pile-up, different riders: that's where the pilot goes (slide 10). The median docked station sees ${D.median_stress} rides per dock per day; the busiest sees ${D.max_stress}. Caveats on screen: capacity is today's snapshot, and these are rider trips only, so Divvy's own rebalancing trucks aren't in the data.`);
 }
 {
   const s = content("Act III · Evidence", "Decision engine: steer the forecast",
