@@ -18,9 +18,11 @@ Deck: `deck/Weather_Ready_Divvy_Final.pptx` (speaker notes on every slide). Befo
 ## Tableau demo (System A, 2 min)
 
 1. Open the dashboard with no filters and read the KPI strip from left to right.
-2. Set the temperature band to 80°F+ and the day type to weekend. The lakefront community areas light up.
-3. Click one hot area to show its station detail and rides per dock per day.
-4. Point out the caveat on screen: capacity is today's snapshot.
+2. On the net-flow map, set Weekdays, All days and "Bikes gained since 4 am". Drag the hour from 6 am to 10 am. The Loop turns teal (+289 bikes across its docks), while West Town and Lincoln Park turn brown.
+3. Drag on to 6 pm, or click 6 pm on the tide chart: the Loop is back to about zero, so the tide has run back out.
+4. Switch to Warm days at 10 am. The Loop gains 375 bikes, 3x a cold weekday (118), so even the commuter tide follows the weather.
+5. Switch to Weekends, Warm days, 2 pm. The teal moves to the beaches and Wrigley Field. The Lake Shore Dr & North Blvd dock gains 37 bikes a day (64% casual), about as many as Franklin & Monroe on a weekday morning (39, 17% casual). That's where the pilot goes.
+6. Point out the caveats on screen: capacity is today's snapshot, and these are rider trips only (Divvy's own trucks aren't in the data).
 
 ## Streamlit demo (System B, 3 min)
 
@@ -36,4 +38,5 @@ Deck: `deck/Weather_Ready_Divvy_Final.pptx` (speaker notes on every slide). Befo
 - **How do you know riders were lost at empty docks?** We don't, because public data can't show them. That's why the pilot logs dock status first (appendix B).
 - **The test used actual weather, but you'd only have a forecast?** Re-scored with forecast-like error (±3°F, 15% wrong rain calls): 17.3%, still below 21.9% (appendix A).
 - **It barely pays?** About $19k buys a measured answer before any system-wide spend; the upside case is +$40k, and trucks freed on cold days aren't counted yet.
+- **Why do the maps ignore Divvy's own rebalancing trucks?** Public trip data doesn't include them. The map shows the pile-ups riders create, which is the work the trucks have to undo.
 - **Capacity changes over time?** Yes. Capacity is a dated snapshot, and the pipeline can refresh it (`python pipeline/pipeline.py fetch_gbfs`).

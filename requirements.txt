@@ -8,8 +8,8 @@ holidays==0.107
 openlineage-python==1.54.0
 dvc==3.67.1
 shapely==2.1.2
-# EDA notebook
-matplotlib==3.10.9
+matplotlib==3.10.9     # pipeline uses its contourpy for the net-flow bands
+# EDA notebook (matplotlib is listed above)
 seaborn==0.13.2
 jupyter==1.1.1
 ipykernel==7.3.0
