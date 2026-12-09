@@ -109,6 +109,28 @@
  },
  "median_stress": 0.55,
  "max_stress": 8.4,
+ "net_flow": {
+  "fill_area": "Loop",
+  "fill_hour": "10 am",
+  "fill_bikes": {
+   "All": 289,
+   "Warm": 375,
+   "Cold": 118
+  },
+  "fill_per_dock": 0.18,
+  "drain_area": "West Town",
+  "drain_per_dock": -0.16,
+  "weekday_dock": {
+   "station": "Franklin St & Monroe St",
+   "bikes_per_day": 39.4,
+   "casual_share": 0.17
+  },
+  "weekend_dock": {
+   "station": "DuSable Lake Shore Dr & North Blvd",
+   "bikes_per_day": 37.3,
+   "casual_share": 0.64
+  }
+ },
  "last12_avg_daily": 16458,
  "last12_casual_share": 0.351,
  "dockless_share": 0.1958,
